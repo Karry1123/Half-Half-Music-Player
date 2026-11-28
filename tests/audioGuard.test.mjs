@@ -436,3 +436,105 @@ test('native: a guest whose element Chromium resumes is held until the host answ
   assert.equal(audio.paused, true, 'no local playback while the page state says paused');
   guard.dispose();
 });
+
+test('native: a foreign player that starts after the pause probe is still classified (issue 1)', async () => {
+  const h = nativeHarness({ pauseDelay: 0, mediaTimeout: 30 }, async () => ({ media: 0, speech: 0 }));
+  h.audio.dispatchEvent(new Event('play')); await flush();
+  h.audio.paused = true; h.audio.dispatchEvent(new Event('pause'));
+  await settlePause();
+  assert.deepEqual(h.pauses, [], 'nobody is playing yet: no verdict');
+  h.listeners.players({ media: 1, speech: 0 }); // the other app's video finally starts
+  assert.deepEqual(h.pauses, ['lossTransient']);
+  assert.equal(h.guard.waiting, true);
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.guard.waiting, false, 'and it gets the same permanent-loss limit');
+  assert.equal(h.guard.blocked, true);
+  h.guard.dispose();
+
+  // Our own restart, or a user action, ends the unexplained pause: later players mean nothing.
+  for (const end of ['play', 'interact']) {
+    const g = nativeHarness({ pauseDelay: 0 }, async () => ({ media: 0, speech: 0 }));
+    g.audio.dispatchEvent(new Event('play')); await flush();
+    g.audio.paused = true; g.audio.dispatchEvent(new Event('pause'));
+    await settlePause();
+    if (end === 'play') { g.audio.paused = false; g.audio.dispatchEvent(new Event('play')); } else g.guard.interact();
+    g.listeners.players({ media: 2, speech: 0 });
+    assert.deepEqual(g.pauses, [], end);
+    g.guard.dispose();
+  }
+});
+
+test('native: a speech-started wait that turns into media only gets the 60 s limit (issue 2)', async () => {
+  const h = nativeHarness({ pauseDelay: 0, mediaTimeout: 30, gainDelay: 500 }, async () => ({ media: 0, speech: 1 }));
+  h.audio.dispatchEvent(new Event('play')); await flush();
+  h.audio.paused = true; h.audio.dispatchEvent(new Event('pause'));
+  await settlePause();
+  assert.equal(h.guard.waiting, true);
+  h.listeners.players({ media: 1, speech: 0 }); // the assistant started a music app
+  h.listeners.players({ media: 1, speech: 0 });
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.guard.waiting, false);
+  assert.equal(h.guard.blocked, true);
+  assert.equal(h.resumes, 0);
+  h.guard.dispose();
+
+  // Our own lingering track right after the prompt must not turn the wait into a loss.
+  const own = nativeHarness({ pauseDelay: 0, mediaTimeout: 30, gainDelay: 500 }, async () => ({ media: 1, speech: 1 }));
+  own.audio.dispatchEvent(new Event('play')); await flush();
+  own.audio.paused = true; own.audio.dispatchEvent(new Event('pause'));
+  await settlePause();
+  own.listeners.players({ media: 1, speech: 0 }); // prompt over, our track still counted
+  own.listeners.players({ media: 0, speech: 0 }); // then released
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(own.guard.waiting, true, 'no media at the deadline: still waiting');
+  own.guard.dispose();
+});
+
+test('native: the duck state clears when the prompt ends while our element is paused (issue 2)', async () => {
+  let playing = true;
+  const h = nativeHarness({ isPlaying: () => playing });
+  h.audio.dispatchEvent(new Event('play')); await flush();
+  h.listeners.players({ media: 1, speech: 1 });
+  assert.equal(h.guard.ducked, true);
+  h.audio.paused = true; // a track change or buffering gap, not an interruption
+  h.listeners.players({ media: 0, speech: 0 });
+  assert.equal(h.guard.ducked, false);
+  assert.deepEqual(h.pauses, []);
+  assert.equal(h.resumes, 0);
+  h.guard.dispose();
+});
+
+test('native: an unexplained pause older than the transient window is a loss, never an auto-resume', async () => {
+  let now = 1000;
+  const h = nativeHarness({ pauseDelay: 0, gainDelay: 10, clock: () => now }, async () => ({ media: 0, speech: 0 }));
+  h.audio.dispatchEvent(new Event('play')); await flush();
+  h.audio.paused = true; h.audio.dispatchEvent(new Event('pause'));
+  await settlePause();
+  now += 300000; // silent for the whole transient window
+  h.listeners.players({ media: 0, speech: 1 }); // a navigation prompt, hours later
+  assert.deepEqual(h.pauses, ['loss']);
+  assert.equal(h.guard.waiting, false);
+  h.listeners.players({ media: 0, speech: 0 });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(h.resumes, 0);
+  h.guard.dispose();
+});
+
+test('native: a verdict or a cancelled resume drops the unexplained pause', async () => {
+  for (const end of ['callStart', 'cancelResume']) {
+    let playing = true;
+    const pauses = [];
+    const h = nativeHarness({ pauseDelay: 0, isPlaying: () => playing, pause: reason => { pauses.push(reason); playing = false; } },
+      async () => ({ media: 0, speech: 0 }));
+    h.audio.dispatchEvent(new Event('play')); await flush();
+    h.audio.paused = true; h.audio.dispatchEvent(new Event('pause'));
+    await settlePause();
+    if (end === 'callStart') h.listeners.interruption({ state: 'callStart' });
+    else { playing = false; h.guard.cancelResume(); }
+    const before = pauses.length;
+    playing = true; // intent is back (a scheduled start) while the element is still paused
+    h.listeners.players({ media: 1, speech: 0 });
+    assert.equal(pauses.length, before, end);
+    h.guard.dispose();
+  }
+});

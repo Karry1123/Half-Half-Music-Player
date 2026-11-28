@@ -79,7 +79,7 @@ export function installAudioGuard({ audio, isPlaying, pause, resume, setDucking,
   const native = !!capacitor?.isNativePlatform?.();
   systemDucks ??= native;
   let lastPlay = -Infinity, pauseTimer, generation = 0;
-  let plugin, ready = Promise.resolve(), queue = Promise.resolve(), timer, mediaTimer, gainTimer, speechWait = false, focused = false, disposed = false;
+  let plugin, ready = Promise.resolve(), queue = Promise.resolve(), timer, mediaTimer, mediaArmed = false, gainTimer, speechWait = false, unexplained = null, unexplainedAt = 0, focused = false, disposed = false;
   let players = { media: 0, speech: 0 };
   const handles = [];
   const serial = fn => { queue = queue.then(() => ready).then(fn).catch(console.warn); };
@@ -90,37 +90,58 @@ export function installAudioGuard({ audio, isPlaying, pause, resume, setDucking,
     const decision = state.decide(kind, isPlaying());
     clearTimeout(timer);
     if (state.waiting) timer = setTimeout(() => { state.decide('loss', false); abandon(); changed(); }, state.remaining);
-    else { clearTimeout(mediaTimer); clearTimeout(gainTimer); }
+    else { disarmMedia(); clearTimeout(gainTimer); }
+    // Any verdict supersedes a pause nobody had explained yet.
+    if (decision === 'pause' || decision === 'resume') unexplained = null;
     if (decision === 'pause') pause(kind);
     if (decision === 'resume') resume();
     if (state.blocked && !state.waiting) abandon();
     changed();
   };
+  const disarmMedia = () => { clearTimeout(mediaTimer); mediaArmed = false; };
+  const armMedia = () => {
+    if (mediaArmed) return;
+    mediaArmed = true;
+    mediaTimer = setTimeout(() => { mediaArmed = false; if (state.waiting && !state.inCall && players.media > 0 && !players.speech) event('loss'); }, mediaTimeout);
+  };
   const foreign = counts => { players = { media: counts?.media | 0, speech: counts?.speech | 0 }; return players.media > 0 || players.speech > 0; };
   // Our elements are paused, so every active media player is foreign. A voice message and another
   // music app look alike at first; only the latter is still playing after `mediaTimeout`.
   const classify = counts => {
-    if (!foreign(counts)) return;
+    if (!foreign(counts)) return false;
+    unexplained = null;
     event('lossTransient');
-    clearTimeout(mediaTimer); clearTimeout(gainTimer);
+    disarmMedia(); clearTimeout(gainTimer);
     speechWait = players.speech > 0;
-    if (state.waiting && !players.speech) mediaTimer = setTimeout(() => { if (state.waiting && !state.inCall && players.media > 0 && !players.speech) event('loss'); }, mediaTimeout);
+    if (state.waiting && !players.speech) armMedia();
+    return true;
   };
   const onPlayers = counts => {
     if (disposed) return;
     const any = foreign(counts);
+    // The prompt we ducked for is over, whatever our element is doing right now.
+    if (state.ducked && !players.speech) event('gain');
+    // Paused from outside with nobody playing yet: the interrupting app's player started late.
+    if (unexplained) {
+      if (!unexplained()) unexplained = null;
+      // Silent for longer than a transient wait may last: whoever plays now, nothing resumes on its own.
+      else if (any && clock() - unexplainedAt >= timeout) { unexplained = null; event('loss'); return; }
+      else if (any) { classify(counts); return; }
+    }
     if (isPlaying() && !audio.paused) {
       // Audible while a prompt plays: the system is ducking us (Android 8+ ducks automatically).
       if (players.speech > 0) event('lossTransientCanDuck');
-      else if (state.ducked) event('gain');
     } else if (state.waiting && !state.inCall) {
       clearTimeout(gainTimer);
+      // A wait that began with a prompt and now faces media only gets the same 60 s limit. Our own
+      // track can linger as "active" for a few seconds after the pause; it is long gone when this fires.
+      if (players.media > 0 && !players.speech) armMedia();
       // Fallback for a prompt whose end Chromium did not resume from; never for foreign media.
       if (!any && speechWait) gainTimer = setTimeout(() => { if (state.waiting && !state.inCall && !players.media && !players.speech) event('gain'); }, gainDelay);
     }
   };
   const started = () => {
-    lastPlay = clock(); generation++; clearTimeout(pauseTimer);
+    lastPlay = clock(); generation++; clearTimeout(pauseTimer); unexplained = null;
     // Chromium regained focus after a transient loss and resumed the element itself: align our state.
     if (state.waiting && !state.inCall) {
       event('gain');
@@ -154,7 +175,7 @@ export function installAudioGuard({ audio, isPlaying, pause, resume, setDucking,
         // With our elements stopped, active media belongs to another player.
         const result = await plugin?.getInterruption();
         if (!valid() || !result) return;
-        if (result.state) event(result.state); else classify(result);
+        if (result.state) event(result.state); else if (!classify(result)) { unexplained = valid; unexplainedAt = clock(); }
       } catch (e) { console.warn(e); }
     }, pauseDelay);
   };
@@ -199,9 +220,9 @@ export function installAudioGuard({ audio, isPlaying, pause, resume, setDucking,
     get ducked() { return state.ducked; },
     event,
     players: onPlayers,
-    cancelResume() { clearTimeout(timer); clearTimeout(mediaTimer); clearTimeout(gainTimer); state.cancelResume(); changed(); if (!isPlaying()) abandon(); },
-    interact() { clearTimeout(timer); clearTimeout(mediaTimer); clearTimeout(gainTimer); state.interact(); changed(); if (!isPlaying()) abandon(); },
-    dispose() { disposed = true; generation++; clearTimeout(pauseTimer); clearTimeout(timer); clearTimeout(mediaTimer); clearTimeout(gainTimer); abandon(); handles.forEach(h => h.remove());
+    cancelResume() { clearTimeout(timer); disarmMedia(); clearTimeout(gainTimer); unexplained = null; state.cancelResume(); changed(); if (!isPlaying()) abandon(); },
+    interact() { clearTimeout(timer); disarmMedia(); clearTimeout(gainTimer); unexplained = null; state.interact(); changed(); if (!isPlaying()) abandon(); },
+    dispose() { disposed = true; generation++; clearTimeout(pauseTimer); clearTimeout(timer); disarmMedia(); clearTimeout(gainTimer); unexplained = null; abandon(); handles.forEach(h => h.remove());
       audio.removeEventListener('play', started); audio.removeEventListener('pause', paused); audio.removeEventListener('ended', ended);
       devices?.removeEventListener?.('devicechange', devicechange); },
   };
