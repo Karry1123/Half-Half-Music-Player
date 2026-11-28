@@ -2,6 +2,7 @@
 import htm from 'htm';
 import { Sunrise, Coffee, Sunset, Music, Moon } from 'lucide-react';
 import { nativePlugin } from './nativeBridge.js';
+import { pushBackLayer } from './mobileRuntime.js';
 const html = htm.bind(React.createElement);
 export const GREETINGS = {
   dawn: { title: '清晨', lines: [
@@ -70,7 +71,8 @@ export async function claimDailyGreeting({ date = new Date(), storage = defaultS
 }
 export function DailyGreeting() {
   const [greeting, setGreeting] = useState(null), [closing, setClosing] = useState(false);
-  const button = useRef(null), timer = useRef(null);
+  const button = useRef(null), timer = useRef(null), backClose = useRef(null);
+  useEffect(() => greeting ? pushBackLayer(() => backClose.current?.()) : undefined, [!!greeting]);
   useEffect(() => { let active = true; claimDailyGreeting().then(value => { if (active) setGreeting(value); }); return () => { active = false; clearTimeout(timer.current); }; }, []);
   useEffect(() => {
     if (!greeting) return;
@@ -81,6 +83,7 @@ export function DailyGreeting() {
     return () => { document.removeEventListener('keydown', key); previous?.focus?.(); };
   }, [greeting]);
   const close = () => { if (closing) return; setClosing(true); timer.current = setTimeout(() => setGreeting(null), globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 200); };
+  backClose.current = close;
   if (!greeting) return null;
   const Icon = { dawn: Sunrise, afternoon: Coffee, dusk: Sunset, evening: Music, midnight: Moon }[greeting.bucket];
   return html`<div class=${`hh-greeting fixed inset-0 z-[100] grid place-items-center bg-black/50 p-6 backdrop-blur-md ${closing ? 'hh-greeting-out' : ''}`} onClick=${e => e.target === e.currentTarget && close()}><style>${`

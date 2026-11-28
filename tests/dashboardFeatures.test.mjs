@@ -247,7 +247,7 @@ test('artist split dialog edits drafts, validates names, resets defaults and sav
   let cursor = 0;
   const Settings = vm.runInNewContext(`${code}; ArtistSplitSettings`, {
     html: htm.bind(React.createElement), splitArtistKey: artistKey, cx: (...parts) => parts.join(' '),
-    Check: () => null, ChevronRight: () => null, useStore() {},
+    Check: () => null, ChevronRight: () => null, useStore() {}, useBackLayer() {},
     useState: initial => { const i = cursor++; if (!(i in state)) state[i] = initial; return [state[i], value => { state[i] = typeof value === 'function' ? value(state[i]) : value; }]; },
     useEffect: fn => effects.push(fn), listeningStats: { artistDecisionList: () => [row] },
     artistSplitStore: { decide: (...args) => saves.push(args), subscribe: () => () => {} },
@@ -279,4 +279,17 @@ test('artist split dialog edits drafts, validates names, resets defaults and sav
   button('取消').props.onClick();
   assert.equal(find(node => node.props?.role === 'dialog'), undefined);
   assert.equal(saves.length, 2);
+});
+
+test('touch: horizontal carousels keep vertical page scrolling, and every search submit closes the keyboard', () => {
+  const read = name => readFileSync(new URL(`../public/${name}`, import.meta.url), 'utf8');
+  // touch-action: pan-x on a carousel swallows vertical drags that start on it, so the page cannot scroll.
+  for (const name of ['discoveryUI.js', 'dashboard.html', 'friendsUI.js', 'accountUI.js'])
+    assert.equal(/overflow-x-auto[^"`]*touch-pan-x|touch-pan-x[^"`]*overflow-x-auto/.test(read(name)), false, name);
+  const page = read('dashboard.html');
+  const search = page.slice(page.indexOf('function SearchDiscovery'), page.indexOf('已识别 ${linkInfo.label}'));
+  assert.match(search, /if \(window\.matchMedia\?\.\('\(pointer: coarse\)'\)\.matches\) field\.current\?\.blur\(\); \};/, 'touch closes the keyboard; desktop keeps focus for refining the query');
+  assert.match(search, /onSubmit=\$\{\(e\) => \{ e\.preventDefault\(\); submit\(\); \}\}/);
+  assert.match(search, /<input ref=\$\{field\}/);
+  assert.match(search, /onMouseDown=\$\{e => e\.preventDefault\(\)/, 'the submit tap must not blur the field before its click');
 });

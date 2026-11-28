@@ -8,7 +8,7 @@
 - Tailwind 保持手机单列、桌面多列；触屏按钮至少 44px 高，表单字体至少 16px。
 - `public/mobile.css` 同时支持 Capacitor 8 注入的 `--safe-area-inset-*` 和浏览器 `env(safe-area-inset-*)`。顶部、横屏两侧和底部均留出安全区。
 - `ResizeObserver` 测量播放器实际高度，为内容预留滚动空间。键盘检测兼容窗口和 visualViewport 一起缩小的情况，输入时隐藏底栏；Android Activity 使用 `adjustResize`。
-- `public/mobileRuntime.js` 是唯一 Android 返回事件入口。弹层按打开顺序后进先出；随后关闭试听、搜索结果，播放台回大厅，房间等待/连接状态退出房间；根视图两秒内再按一次才退出。退出某一层会清除上次退出计时。返回搜索时使未完成请求失效，防止结果重新弹回。
+- `public/mobileRuntime.js` 是唯一 Android 返回事件入口。弹层按打开顺序后进先出；随后关闭试听、搜索结果，播放台回大厅，房间等待/连接状态退出房间（对方已连上后返回手势不再离开房间，只有带确认框的离开按钮可以）；根视图两秒内再按一次才离开：正在播放、等待恢复或在房间里时是退到后台（`minimizeApp`，等同 Home 键，音乐和连接保持，提示“再按一次返回桌面…”），空闲时才真正结束 Activity（`exitApp`）。播放器和 P2P 连接都在 WebView 里，结束 Activity 会让音乐停止。退出某一层会清除上次退出计时。返回搜索时使未完成请求失效，防止结果重新弹回。
 - 更新提示也可返回关闭；已开始的 APK 下载不会因关闭提示而中止。
 - Android 音频直接使用 HTMLAudioElement，避免分析器所在 AudioContext 挂起造成静音。浏览器仍保留频谱分析。Android 因此不显示真实音频频谱。
 - 自研 `PlaybackService`（`android/app/src/main/java/com/halfhalf/musicplayer/`）同时持有 MediaSession、MediaStyle 通知和 PARTIAL_WAKE_LOCK：通知显示封面大图、歌手、同步状态、可拖动进度条和上一首 / 播放暂停 / 下一首；锁屏和耳机媒体键走同一个会话。JS 侧只有 `public/nativePlayback.js` 一条通道：订阅 store 推送状态，切歌时抓封面缩到 512px 推给原生缓存。暂停 2 秒后退出前台并释放锁但保留通知可继续；清掉曲目或从最近任务划掉才撤通知。第三方前台服务插件已移除。Android 上不再使用 WebView 自己的 `navigator.mediaSession`，避免两套会话互相覆盖。
@@ -90,7 +90,7 @@ capacitor.config.json / Dockerfile / .dockerignore / .gitignore
 
 运行 `npm test`、`npm run cap:sync`、`npm run android:debug`。构建时设置公开的 `MUSIC_API_URL` / `SIGNAL_URL` 等配置；未设置音乐服务地址的 APK 会使用演示搜索，不会自动连接你的 Render 实例。不要把 API_TOKEN 写进前端构建产物。
 
-真机清单：320/360/390px 竖屏、横屏、手势/三键导航；设置/本机曲库/二维码/试听/搜索/房间等待逐层返回；根视图双击退出；搜索键盘开关；导入大文件、重启后离线播放、旧库迁移后检查数量；播放时锁屏 10 分钟、微信切换、耳机媒体键、通知权限拒绝、来电音频焦点、暂停后检查前台服务停止。
+真机清单：320/360/390px 竖屏、横屏、手势/三键导航；设置/本机曲库/二维码/试听/搜索/房间等待逐层返回；根视图双击退出（空闲）或退到后台（播放中 / 房间内，音乐不停）；搜索键盘开关；导入大文件、重启后离线播放、旧库迁移后检查数量；播放时锁屏 10 分钟、微信切换、耳机媒体键、通知权限拒绝、来电音频焦点、暂停后检查前台服务停止。
 
 以下附录直接摘录本次实现，完整集成见 `public/dashboard.html`。
 
@@ -106,14 +106,18 @@ export function pushBackLayer(close) {
   return () => { const i = layers.indexOf(layer); if (i >= 0) layers.splice(i, 1); };
 }
 
-export function createBackHandler({ keyboard, navigate, notify, exit, now = Date.now }) {
+// At the root, two presses within two seconds leave the app. The player and the room connection live
+// in the WebView, so finishing the Activity would stop the music: while `background()` returns a hint
+// (something is playing, or a room is open) the second press only moves the task to the back, like the
+// Home button; otherwise it really exits.
+export function createBackHandler({ keyboard, navigate, notify, exit, minimize = exit, background = () => '', now = Date.now }) {
   let lastPress = null;
   return () => {
     if (layers.length) { lastPress = null; layers.at(-1).close(); return; }
     if (keyboard() || navigate()) { lastPress = null; return; }
-    const time = now();
-    if (lastPress !== null && time - lastPress < 2000) { lastPress = null; exit(); }
-    else { lastPress = time; notify('再按一次退出应用'); }
+    const time = now(), stay = background();
+    if (lastPress !== null && time - lastPress < 2000) { lastPress = null; if (stay) minimize(); else exit(); }
+    else { lastPress = time; notify(stay || '再按一次退出应用'); }
   };
 }
 
@@ -122,7 +126,7 @@ export async function installAndroidBack(options) {
   if (cap?.getPlatform?.() !== 'android') return () => {};
   const app = nativePlugin('App');
   const handle = await app.addListener('backButton', createBackHandler({
-    ...options, exit: () => app.exitApp(),
+    ...options, exit: () => app.exitApp(), minimize: () => app.minimizeApp(),
     keyboard: () => {
       const el = document.activeElement;
       if (el?.matches('input, textarea, [contenteditable="true"]')) { el.blur(); return true; }
@@ -264,12 +268,28 @@ store ──installNativePlayback──▶ PlaybackSession.update(state) / setAr
                                                      └ 不在：拉起 MainActivity 并带 hh.action，JS 恢复曲库后执行
 ```
 
+### 其他应用出声时怎么处理（音频焦点）
+
+Android 上所有音乐 App 收到的都是同一套音频焦点信号，差别只在每种信号下的选择。本项目的选择与网易云等原生播放器一致：
+
+| 场景 | 系统行为 | 本项目 |
+|---|---|---|
+| 微信文字消息提示音、普通通知 | 不抢焦点，直接混音 | 不处理，音乐照常播放 |
+| 导航播报、语音助手（`MAY_DUCK`） | Android 8+ 自动把本应用音量压低，播报完恢复，不回调 | 音乐不暂停；原生上报“语音类播放器出现”，页面只记录 `audioDucked` 状态，不再二次降音量 |
+| 微信语音消息、导航播报（不允许压音量） | `LOSS_TRANSIENT`，WebView 暂停元素，对方结束后 WebView 自行恢复 | 页面判定为瞬时中断进入等待；WebView 重新拿到焦点自行恢复时（`play` 事件）把状态对齐为“继续播放”。只有以语音播报开始的等待，才额外在所有外部播放器消失 1.5 秒后兜底恢复 |
+| 来电、微信电话 | `LOSS_TRANSIENT` + 通话模式 | 通话监听模式（见下文），挂断后继续 |
+| 另一个音乐 / 视频 App 开始播放 | `LOSS`，WebView 暂停并放弃焦点 | 先按瞬时中断等待；对方媒体播放持续超过 60 秒（`mediaTimeout`）即判定为永久丢失，不再恢复并停止监听。对方播放中的空档（切视频、缓冲、暂停）不会被当成结束：永久丢失后 WebView 不会自行恢复，页面也不会抢回播放 |
+| 拔耳机、蓝牙断开 | `ACTION_AUDIO_BECOMING_NOISY` | 立即暂停，不自动恢复 |
+
+实现上 **WebView 是唯一的焦点持有者**。原生层曾经自己申请过 `AudioFocusRequest`（见提交 38d426b 之前），但 Chromium 为每个播放中的媒体元素也会申请焦点，同一进程里两个申请互相打断，导致音乐自己把自己暂停，因此改回 WebView 独占。现在 `AudioGuardPlugin` 只做传感器：监听期间注册 `AudioManager.AudioPlaybackCallback`（API 26+），把当前活动播放器按 usage 分成媒体类（`USAGE_MEDIA` / `GAME` / `UNKNOWN`）和语音类（导航、助手、无障碍、语音通话）两个计数，通过 `players` 事件推给页面；`getInterruption()` 在本应用元素被外部暂停后也返回同样的计数（此时所有媒体类播放器都属于别的 App）。分类逻辑全部在 `public/audioGuard.js` 里，可以用 Node 测试覆盖：元素出声时有语音类播放器 → 压音量状态；元素被外部暂停且存在任何外部播放器 → `lossTransient`；WebView 自行恢复或语音播报结束 → `gain` 继续；仅媒体类且持续超过 `mediaTimeout` → `loss`。
+
 来电走独立的“通话监听模式”（`AudioGuardPlugin` + `public/audioGuard.js` 的 `callStart` / `callEnded`）：音乐正常播放时不再轮询。Android 12+ 用 `AudioManager.OnModeChangedListener` 事件发现来电（响铃或接通），更早的版本在 WebView 因焦点丢失暂停后由 `getInterruption()` 查到通话模式；进入通话后只监听通话结束（12+ 靠事件，旧版本每 500 毫秒查一次），一结束就发 `callEnded`，页面立即恢复播放并退出监听。通话时长不受 5 分钟瞬时焦点窗口限制（安全上限 2 小时）；用户在通话中手动操作或关闭“自动继续”设置即取消恢复。通话期间 `audioFocusTransient` 保持为真，前台服务和通知不会被撤，但 CPU 唤醒锁只在真正出声（`playing`）时持有，通话和等待恢复期间释放。
 
 `hold` 的含义与旧前台服务一致：`playing || playbackPending || session.out.intent || audioFocusTransient`，切歌间隙和短暂失去焦点不会丢前台。Android 12+ 后台禁止启动前台服务时，服务退回普通通知并记录日志，页面回到前台（visibilitychange）后重推一次。
 
 ## 本次验证记录
 
+- 音频焦点（2026-11-27，API 36 模拟器 + 一个独立包名的测试 App 用指定 usage / 焦点类型发声）：导航播报 `MAY_DUCK` 音乐不停、`audioDucked` 置位后复原；导航播报 `GAIN_TRANSIENT` 暂停 → 等待 → 播报结束自动继续；`USAGE_MEDIA` + `GAIN_TRANSIENT`（语音消息）同上；来电 `callStart` 暂停、挂断 `callEnded` 继续；`USAGE_MEDIA` + `GAIN` 持续 75 秒（另一个音乐 App）暂停等待，60 秒后转为永久丢失，对方停止后不恢复。`dumpsys audio` 确认焦点持有者是 Chromium 的 `AudioFocusDelegate`。
 - 44 项 Node 测试通过，包括返回栈和原生存储模拟桥测试。
 - Edge 无头浏览器：320/360/390/768/1280px 无横向溢出；屏蔽外部网络仍可加载。
 - Android 桥模拟：设置 → 播放台 → 大厅 → 退出提示 → 第二次退出通过。

@@ -63,30 +63,70 @@ export function outputDisappeared(before, after) {
   return !!before && [...before].some(id => !after.has(id));
 }
 
+// Android: the WebView owns audio focus and already pauses / ducks / resumes on its own; the native
+// plugin only reports which kinds of foreign players are active ("players": media / speech counts).
+// Speech (navigation, assistant, voice chat) means a transient interruption; foreign media that is
+// still playing after `mediaTimeout` is another music app, a permanent loss. After a transient loss
+// Chromium resumes the element itself (its `play` event ends the wait); after a permanent loss it
+// never does, so a gap in another media app's playback must not be taken for the end of it. Only a
+// wait that began with a speech prompt also ends when no player has been active for `gainDelay`. When the system ducks for
+// us (`systemDucks`, the Android default) the duck state is bookkeeping only and the volume is untouched.
 export function installAudioGuard({ audio, isPlaying, pause, resume, setDucking, publish,
   nativePlugin, capacitor = globalThis.Capacitor, navigator = globalThis.navigator,
-  autoResume, clock = Date.now, timeout = 300000, callTimeout = 7200000, consumeAppPause = () => false,
-  ignorePause = () => false, pauseDelay = 500 }) {
+  autoResume, clock = Date.now, timeout = 300000, callTimeout = 7200000, mediaTimeout = 60000, gainDelay = 1500, consumeAppPause = () => false,
+  ignorePause = () => false, pauseDelay = 500, systemDucks }) {
   const state = createAudioGuardState({ clock, autoResume, timeout, callTimeout });
   const native = !!capacitor?.isNativePlatform?.();
+  systemDucks ??= native;
   let lastPlay = -Infinity, pauseTimer, generation = 0;
-  let plugin, ready = Promise.resolve(), queue = Promise.resolve(), timer, focused = false, disposed = false;
+  let plugin, ready = Promise.resolve(), queue = Promise.resolve(), timer, mediaTimer, gainTimer, speechWait = false, focused = false, disposed = false;
+  let players = { media: 0, speech: 0 };
   const handles = [];
   const serial = fn => { queue = queue.then(() => ready).then(fn).catch(console.warn); };
   const abandon = () => { focused = false; serial(async () => { await plugin?.abandonFocus(); focused = false; }); };
-  const changed = () => { setDucking(state.ducked ? 0.3 : 1); publish(); };
+  const changed = () => { setDucking(state.ducked && !systemDucks ? 0.3 : 1); publish(); };
   const event = kind => {
     if (disposed) return;
     const decision = state.decide(kind, isPlaying());
     clearTimeout(timer);
     if (state.waiting) timer = setTimeout(() => { state.decide('loss', false); abandon(); changed(); }, state.remaining);
+    else { clearTimeout(mediaTimer); clearTimeout(gainTimer); }
     if (decision === 'pause') pause(kind);
     if (decision === 'resume') resume();
     if (state.blocked && !state.waiting) abandon();
     changed();
   };
+  const foreign = counts => { players = { media: counts?.media | 0, speech: counts?.speech | 0 }; return players.media > 0 || players.speech > 0; };
+  // Our elements are paused, so every active media player is foreign. A voice message and another
+  // music app look alike at first; only the latter is still playing after `mediaTimeout`.
+  const classify = counts => {
+    if (!foreign(counts)) return;
+    event('lossTransient');
+    clearTimeout(mediaTimer); clearTimeout(gainTimer);
+    speechWait = players.speech > 0;
+    if (state.waiting && !players.speech) mediaTimer = setTimeout(() => { if (state.waiting && !state.inCall && players.media > 0 && !players.speech) event('loss'); }, mediaTimeout);
+  };
+  const onPlayers = counts => {
+    if (disposed) return;
+    const any = foreign(counts);
+    if (isPlaying() && !audio.paused) {
+      // Audible while a prompt plays: the system is ducking us (Android 8+ ducks automatically).
+      if (players.speech > 0) event('lossTransientCanDuck');
+      else if (state.ducked) event('gain');
+    } else if (state.waiting && !state.inCall) {
+      clearTimeout(gainTimer);
+      // Fallback for a prompt whose end Chromium did not resume from; never for foreign media.
+      if (!any && speechWait) gainTimer = setTimeout(() => { if (state.waiting && !state.inCall && !players.media && !players.speech) event('gain'); }, gainDelay);
+    }
+  };
   const started = () => {
     lastPlay = clock(); generation++; clearTimeout(pauseTimer);
+    // Chromium regained focus after a transient loss and resumed the element itself: align our state.
+    if (state.waiting && !state.inCall) {
+      event('gain');
+      // A guest only asks the host to play: hold the element until the host's anchor starts both sides.
+      if (!isPlaying()) { audio.pause?.(); return; }
+    }
     if (state.blocked) { pause('loss'); return; }
     serial(async () => {
       if (disposed || !isPlaying() || focused || !plugin) return;
@@ -113,7 +153,8 @@ export function installAudioGuard({ audio, isPlaying, pause, resume, setDucking,
       try {
         // With our elements stopped, active media belongs to another player.
         const result = await plugin?.getInterruption();
-        if (valid() && result?.state) event(result.state);
+        if (!valid() || !result) return;
+        if (result.state) event(result.state); else classify(result);
       } catch (e) { console.warn(e); }
     }, pauseDelay);
   };
@@ -124,6 +165,7 @@ export function installAudioGuard({ audio, isPlaying, pause, resume, setDucking,
       ready = Promise.all([
         plugin.addListener('becomingNoisy', () => event('becomingNoisy')),
         plugin.addListener('interruption', ({ state }) => event(state)),
+        plugin.addListener('players', onPlayers),
       ]).then(list => { handles.push(...list); if (disposed) list.forEach(h => h.remove()); }).catch(console.warn);
     } catch (e) { console.warn(e); }
   }
@@ -154,10 +196,12 @@ export function installAudioGuard({ audio, isPlaying, pause, resume, setDucking,
     get blocked() { return state.blocked; },
     get waiting() { return state.waiting; },
     get inCall() { return state.inCall; },
+    get ducked() { return state.ducked; },
     event,
-    cancelResume() { clearTimeout(timer); state.cancelResume(); changed(); if (!isPlaying()) abandon(); },
-    interact() { clearTimeout(timer); state.interact(); changed(); if (!isPlaying()) abandon(); },
-    dispose() { disposed = true; generation++; clearTimeout(pauseTimer); clearTimeout(timer); abandon(); handles.forEach(h => h.remove());
+    players: onPlayers,
+    cancelResume() { clearTimeout(timer); clearTimeout(mediaTimer); clearTimeout(gainTimer); state.cancelResume(); changed(); if (!isPlaying()) abandon(); },
+    interact() { clearTimeout(timer); clearTimeout(mediaTimer); clearTimeout(gainTimer); state.interact(); changed(); if (!isPlaying()) abandon(); },
+    dispose() { disposed = true; generation++; clearTimeout(pauseTimer); clearTimeout(timer); clearTimeout(mediaTimer); clearTimeout(gainTimer); abandon(); handles.forEach(h => h.remove());
       audio.removeEventListener('play', started); audio.removeEventListener('pause', paused); audio.removeEventListener('ended', ended);
       devices?.removeEventListener?.('devicechange', devicechange); },
   };

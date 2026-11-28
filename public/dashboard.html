@@ -2181,9 +2181,10 @@ audioGuard = installAudioGuard({
   consumeAppPause: () => { if (!session.out.appPauses) return false; session.out.appPauses--; return true; },
   ignorePause: () => !!get().preview,
   setDucking: factor => { audioDuck = factor; session.out.setVolume(get().volume); },
-  publish: () => set({ audioFocusTransient: !!audioGuard?.waiting }),
+  publish: () => set({ audioFocusTransient: !!audioGuard?.waiting, audioDucked: !!audioGuard?.ducked }),
   pause: reason => {
-    toast(reason === 'becomingNoisy' ? '耳机已断开，已暂停播放' : reason === 'callStart' ? '来电，已暂停，通话结束后自动继续' : '其他应用正在播放，已暂停');
+    toast(reason === 'becomingNoisy' ? '耳机已断开，已暂停播放' : reason === 'callStart' ? '来电，已暂停，通话结束后自动继续'
+      : audioGuard?.waiting ? '其他应用正在播放，已暂停，结束后自动继续' : '其他应用正在播放，已暂停');
     if (session.isGuest) {
       const position = session.out.audio.currentTime;
       session.out.stopAt(now(), position);
@@ -4810,22 +4811,27 @@ function SearchDiscovery({ onSearch, onSelectTrack }) {
   const isLink = !!parseLink(keyword);
   const linkInfo = detectLink(keyword);
   const run = (q = keyword, p = platform) => q.trim() && onSearch(q, p);
+  const field = useRef(null);
+  // On touch devices submitting closes the keyboard, whichever key started the search: the keyboard's own search key
+  // leaves the field focused, and the results would stay hidden behind the keyboard.
+  const submit = (q = keyword) => { if (!q.trim()) return; run(q); if (window.matchMedia?.('(pointer: coarse)').matches) field.current?.blur(); };
 
   return html`<section class="hh-discovery relative z-10" aria-label="发现与检索">
     <${PageHeading} eyebrow="DISCOVER / TOGETHER" title="今天，听点什么？" subtitle="寻找一首喜欢的歌，让两个人的日常同频。" />
 
-    <form class="hh-content-panel mx-auto mt-3 flex max-w-3xl items-center gap-2 rounded-2xl p-2 focus-within:ring-2 focus-within:ring-host/40" onSubmit=${(e) => { e.preventDefault(); run(); }}>
+    <form class="hh-content-panel mx-auto mt-3 flex max-w-3xl items-center gap-2 rounded-2xl p-2 focus-within:ring-2 focus-within:ring-host/40" onSubmit=${(e) => { e.preventDefault(); submit(); }}>
       <span class="pl-3 text-sand-500">${isLink ? html`<${Link2} size=${18} class="text-host" />` : html`<${Search} size=${18} />`}</span>
-      <input value=${keyword} onInput=${(e) => setKeyword(e.target.value)} enterkeyhint="search" aria-label="搜索歌曲、歌手或粘贴链接"
+      <input ref=${field} value=${keyword} onInput=${(e) => setKeyword(e.target.value)} enterkeyhint="search" aria-label="搜索歌曲、歌手或粘贴链接"
         onPaste=${(e) => {
           // 粘贴的是链接：不用再按回车，直接解析
           const text = e.clipboardData.getData('text');
-          if (detectLink(text)) { e.preventDefault(); setKeyword(text.trim()); run(text.trim()); }
+          if (detectLink(text)) { e.preventDefault(); setKeyword(text.trim()); submit(text.trim()); }
         }}
         placeholder="歌名、歌手或音源链接"
         class="min-w-0 flex-1 bg-transparent py-3 text-base outline-none placeholder:text-sand-500" />
       ${keyword && html`<button type="button" class="grid h-8 w-8 place-items-center rounded-full text-sand-500 hover:bg-white/10 hover:text-sand-50" onClick=${() => setKeyword('')} aria-label="清空"><${X} size=${15} /></button>`}
-      <button class="inline-flex items-center gap-1.5 rounded-xl hh-primary px-5 py-3 text-sm font-semibold transition disabled:opacity-50" disabled=${searching || !keyword.trim()}>
+      <button class="inline-flex items-center gap-1.5 rounded-xl hh-primary px-5 py-3 text-sm font-semibold transition disabled:opacity-50" disabled=${searching || !keyword.trim()}
+        aria-label=${isLink ? '解析链接' : '搜索'} onMouseDown=${e => e.preventDefault() /* keep focus in the field until the click lands: no keyboard or layout change mid-tap */}>
         ${searching ? html`<${Loader2} size=${16} class="animate-spin" />` : isLink ? html`<${Link} size=${16} />` : html`<${Search} size=${16} />`}
         <span class="hidden sm:inline">${isLink ? '解析链接' : '搜索'}</span>
       </button>
@@ -5036,6 +5042,7 @@ function ArtistSplitSettings({ card }) {
   useStore(s => s.statsRevision);
   const [, revise] = useState(0);
   const [editing, setEditing] = useState(null);
+  useBackLayer(!!editing, () => setEditing(null));
   const [draft, setDraft] = useState({ answer: 'keep', names: [] });
   const openEditor = row => { setDraft({ answer: row.answer, names: [...row.pieces] }); setEditing(row.key); };
   useEffect(() => artistSplitStore.subscribe(() => revise(value => value + 1)), []);
@@ -5547,7 +5554,6 @@ function App() {
     ${invitation && html`<div class="fixed inset-0 z-[90] grid place-items-center bg-black/70 p-5"><section role="dialog" aria-modal="true" aria-label="一起听邀请" class="w-full max-w-sm space-y-5 rounded-3xl bg-ink-900 p-6"><p>${invitation.nickname} 邀请你一起听歌，是否加入？</p><div class="flex justify-end gap-4">${[false, true].map(accept => html`<button class="rounded-xl border border-ink-600 px-5 py-3" onClick=${() => { session.out.unlock(); sendSocial({ type: 'INVITE_LISTEN_RESPONSE', inviteId: invitation.inviteId, accept }); setInvitation(null); }}>${accept ? '加入' : '暂不'}</button>`)}</div></section></div>`}
     <${DailyGreeting} />
     <${PreviewDock} />
-    <${Toasts} />
     <${DropOverlay} />
     <${LocalLibraryModal} />
     <${ConnSettingsModal} />
@@ -5562,18 +5568,6 @@ function App() {
 }
 
 function AppShell() {
-  useEffect(() => {
-    let disposed = false, remove;
-    installAndroidBack({ notify: toast, navigate: () => {
-      const s = get();
-      if (s.preview) { stopPreview(); return true; }
-      if (s.results.length || s.searching) { searchEpoch++; set({ results: [], searchMeta: null, searching: false, query: '' }); return true; }
-      if (s.screen !== 'home') { set({ screen: 'home' }); return true; }
-      if (s.role) { session.leave(); return true; }
-      return false;
-    }}).then(fn => { if (disposed) fn(); else remove = fn; }).catch(console.error);
-    return () => { disposed = true; remove?.(); };
-  }, []);
   useEffect(() => {
     iceReady = applyIce();
     api.init();
@@ -5592,7 +5586,22 @@ function AppShell() {
   return html`<${App} />`;
 }
 
-createRoot(document.getElementById('root')).render(html`<${AccountGate} client=${account}><${AppShell} /><//>`);
+// Installed outside the account gate, so back also works (and its hint shows) on the sign-in screen.
+installAndroidBack({ notify: toast, navigate: () => {
+  const s = get();
+  if (s.preview) { stopPreview(); return true; }
+  if (s.results.length || s.searching) { searchEpoch++; set({ results: [], searchMeta: null, searching: false, query: '' }); return true; }
+  if (s.screen !== 'home') { set({ screen: 'home' }); return true; }
+  // Back cancels a room that is still waiting or connecting. Once the peer is connected a back
+  // gesture never leaves it: only the leave button (with its confirmation) does that.
+  if (s.role && !['open', 'reconnecting'].includes(s.conn)) { session.leave(); return true; }
+  return false;
+}, background: () => {
+  const s = get();
+  if (s.role) return '再按一次返回桌面，房间保持连接';
+  return s.playing || s.playbackPending || session.out.intent || s.audioFocusTransient ? '再按一次返回桌面，音乐继续播放' : '';
+}}).catch(console.error);
+createRoot(document.getElementById('root')).render(html`<${React.Fragment}><${AccountGate} client=${account}><${AppShell} /><//><${Toasts} /><//>`);
 </script>
 </body>
 </html>

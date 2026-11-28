@@ -61,19 +61,99 @@ test('only identifiable audio outputs count; disappearance versus addition', () 
 });
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
-test('native WebView focus losses during own starts and track changes never pause', async () => {
-  const listeners = {};
+function nativeHarness(extra = {}, reply = async () => ({})) {
+  const listeners = {}, calls = [];
   const h = harness({ capacitor: { isNativePlatform: () => true }, nativePlugin: () => ({
     addListener: async (name, fn) => { listeners[name] = fn; return { remove() {} }; },
-    requestFocus: async () => ({ granted: true }), abandonFocus: async () => {},
-  }) });
-  await flush();
-  for (let track = 0; track < 5; track++) {
-    h.audio.dispatchEvent(new Event('play'));
-    listeners.focusChange?.({ state: 'loss' });
-    listeners.focusChange?.({ state: 'lossTransient' });
-  }
+    requestFocus: async () => { calls.push('request'); return { granted: true }; },
+    abandonFocus: async () => { calls.push('abandon'); }, getInterruption: reply,
+  }), ...extra });
+  return Object.assign(h, { listeners, calls });
+}
+
+test('native: a speech prompt while audible is a system duck, bookkeeping only, restored when it ends', async () => {
+  const h = nativeHarness();
+  h.audio.dispatchEvent(new Event('play')); await flush();
+  h.listeners.players({ media: 1, speech: 1 }); // our own track plus a navigation prompt
+  assert.equal(h.guard.ducked, true);
+  assert.equal(h.volume, 1, 'Android ducks the WebView itself; the page must not duck twice');
+  h.listeners.players({ media: 1, speech: 0 });
+  assert.equal(h.guard.ducked, false);
   assert.deepEqual(h.pauses, []);
+  h.guard.dispose();
+});
+
+test('web ducks the element itself', () => {
+  const h = harness();
+  h.guard.event('lossTransientCanDuck');
+  assert.equal(h.volume, 0.3);
+  h.guard.event('gain');
+  assert.equal(h.volume, 1);
+  h.guard.dispose();
+});
+
+test('native: external pause during a speech prompt waits, then resumes when no foreign player is left', async () => {
+  const h = nativeHarness({ pauseDelay: 0, gainDelay: 20 }, async () => ({ media: 0, speech: 1 }));
+  h.audio.dispatchEvent(new Event('play')); await flush();
+  h.audio.paused = true; h.audio.dispatchEvent(new Event('pause'));
+  await settlePause();
+  assert.deepEqual(h.pauses, ['lossTransient']);
+  assert.equal(h.guard.waiting, true);
+  h.listeners.players({ media: 0, speech: 1 });
+  assert.equal(h.resumes, 0, 'the prompt is still playing');
+  h.listeners.players({ media: 0, speech: 0 });
+  h.listeners.players({ media: 0, speech: 1 }); // a second sentence within the debounce
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(h.resumes, 0, 'a short gap between prompts is not the end');
+  h.listeners.players({ media: 0, speech: 0 });
+  assert.equal(h.resumes, 0, 'debounced');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(h.resumes, 1);
+  assert.equal(h.guard.waiting, false);
+  assert.equal(h.calls.includes('abandon'), false);
+  h.guard.dispose();
+});
+
+test('native: foreign media is a voice message until mediaTimeout, then another music app', async () => {
+  const h = nativeHarness({ pauseDelay: 0, mediaTimeout: 30 }, async () => ({ media: 1, speech: 0 }));
+  h.audio.dispatchEvent(new Event('play')); await flush();
+  h.audio.paused = true; h.audio.dispatchEvent(new Event('pause'));
+  await settlePause();
+  assert.deepEqual(h.pauses, ['lossTransient']);
+  assert.equal(h.guard.waiting, true);
+  h.listeners.players({ media: 1, speech: 0 });
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(h.guard.waiting, false, 'still playing after the grace period: permanent loss');
+  assert.equal(h.guard.blocked, true);
+  assert.equal(h.calls.includes('abandon'), true);
+  h.listeners.players({ media: 0, speech: 0 });
+  assert.equal(h.resumes, 0);
+  h.guard.dispose();
+
+  const short = nativeHarness({ pauseDelay: 0, mediaTimeout: 30 }, async () => ({ media: 1, speech: 0 }));
+  short.audio.dispatchEvent(new Event('play')); await flush();
+  short.audio.paused = true; short.audio.dispatchEvent(new Event('pause'));
+  await settlePause();
+  short.listeners.players({ media: 0, speech: 0 }); // a gap in the other app's playback proves nothing
+  await settlePause();
+  assert.equal(short.resumes, 0, 'foreign media: only Chromium regaining focus ends the wait');
+  short.audio.paused = false; short.audio.dispatchEvent(new Event('play')); // the voice message ended, Chromium resumed
+  assert.equal(short.resumes, 1);
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(short.guard.blocked, false, 'the grace timer is disarmed by the resume');
+  short.guard.dispose();
+});
+
+test('native: Chromium resuming the element after a transient loss aligns the page state', async () => {
+  const h = nativeHarness({ pauseDelay: 0 }, async () => ({ media: 0, speech: 1 }));
+  h.audio.dispatchEvent(new Event('play')); await flush();
+  h.audio.paused = true; h.audio.dispatchEvent(new Event('pause'));
+  await settlePause();
+  assert.equal(h.guard.waiting, true);
+  h.audio.paused = false; h.audio.dispatchEvent(new Event('play'));
+  assert.equal(h.resumes, 1);
+  assert.equal(h.guard.waiting, false);
+  assert.equal(h.guard.blocked, false);
   h.guard.dispose();
 });
 
@@ -121,9 +201,9 @@ test('native listeners precede monitoring; transient retains monitoring; user pa
       abandonFocus: async () => { calls.push('abandon'); } };
   } });
   h.audio.dispatchEvent(new Event('play')); await flush();
-  assert.deepEqual(calls, ['becomingNoisy', 'interruption', 'request']);
-  listeners.interruption({ state: 'lossTransientCanDuck' }); assert.equal(h.volume, 0.3);
-  listeners.interruption({ state: 'gain' }); assert.equal(h.volume, 1);
+  assert.deepEqual(calls, ['becomingNoisy', 'interruption', 'players', 'request']);
+  listeners.interruption({ state: 'lossTransientCanDuck' }); assert.equal(h.guard.ducked, true); assert.equal(h.volume, 1);
+  listeners.interruption({ state: 'gain' }); assert.equal(h.guard.ducked, false);
   listeners.interruption({ state: 'lossTransient' }); await flush();
   assert.deepEqual(h.pauses, ['lossTransient']); assert.equal(h.guard.waiting, true);
   assert.equal(calls.includes('abandon'), false);
@@ -196,16 +276,14 @@ test('native call events: pause keeps monitoring, callEnded resumes once', async
   h.guard.dispose();
 });
 
-test('native external pause requires corroboration; real media and calls pause', async () => {
-  for (const state of [undefined, 'loss', 'lossTransient']) {
-    const h = harness({ pauseDelay: 0, capacitor: { isNativePlatform: () => true }, nativePlugin: () => ({
-      addListener: async () => ({ remove() {} }), requestFocus: async () => ({ granted: true }),
-      abandonFocus: async () => {}, getInterruption: async () => ({ state }),
-    }) });
+test('native external pause requires corroboration; foreign players and calls pause', async () => {
+  for (const [reply, expected, waiting] of [[undefined, [], false], [{}, [], false], [{ media: 0, speech: 0 }, [], false],
+    [{ media: 1, speech: 0 }, ['lossTransient'], true], [{ media: 0, speech: 1 }, ['lossTransient'], true], [{ state: 'callStart' }, ['callStart'], true]]) {
+    const h = nativeHarness({ pauseDelay: 0 }, async () => reply);
     h.audio.paused = true; h.audio.dispatchEvent(new Event('pause'));
     await settlePause();
-    assert.deepEqual(h.pauses, state ? [state] : []);
-    assert.equal(h.guard.waiting, state === 'lossTransient');
+    assert.deepEqual(h.pauses, expected, JSON.stringify(reply));
+    assert.equal(h.guard.waiting, waiting, JSON.stringify(reply));
     h.guard.dispose();
   }
 });
@@ -339,4 +417,22 @@ test('transient focus pause keeps the native service held until canceled', async
   session.out.intent = false; publish({ playing: false }); await flush();
   assert.equal(updates.at(-1).hold, false);
   assert.equal(updates.at(-1).active, true);
+});
+test('native: a guest whose element Chromium resumes is held until the host answers', async () => {
+  const listeners = {};
+  const audio = Object.assign(new EventTarget(), { paused: false, ended: false, pause() { this.paused = true; this.dispatchEvent(new Event('pause')); } });
+  let intent = true, requests = 0;
+  const guard = installAudioGuard({ audio, isPlaying: () => intent, pauseDelay: 0,
+    pause: () => { intent = false; }, resume: () => { requests++; }, // a guest only sends a request
+    setDucking() {}, publish() {}, navigator: null, capacitor: { isNativePlatform: () => true }, nativePlugin: () => ({
+      addListener: async (name, fn) => { listeners[name] = fn; return { remove() {} }; },
+      requestFocus: async () => ({ granted: true }), abandonFocus: async () => {}, getInterruption: async () => ({ media: 0, speech: 1 }) }) });
+  audio.dispatchEvent(new Event('play')); await flush();
+  audio.paused = true; audio.dispatchEvent(new Event('pause'));
+  await settlePause();
+  assert.equal(guard.waiting, true);
+  audio.paused = false; audio.dispatchEvent(new Event('play')); // Chromium resumed on its own
+  assert.equal(requests, 1);
+  assert.equal(audio.paused, true, 'no local playback while the page state says paused');
+  guard.dispose();
 });

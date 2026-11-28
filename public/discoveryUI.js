@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import htm from 'htm';
 import { Music2, Flame, X } from 'lucide-react';
 import { coverSrc, coverError } from './coverUrl.js';
+import { pushBackLayer } from './mobileRuntime.js';
 const html = htm.bind(React.createElement);
 // Successful results survive page unmounts; refreshing never inserts demo songs.
 const discoveryCache = new WeakMap();
@@ -36,7 +37,7 @@ export function loadDiscovery(client, { force = false } = {}) {
 }
 const cover = (t, i) => html`<div className="relative grid aspect-square place-items-center overflow-hidden rounded-xl bg-gradient-to-br from-host/30 to-guest/20">${t.cover ? html`<img onError=${e => coverError(e, t)} referrerPolicy="no-referrer" src=${coverSrc(t.cover)} alt="" loading="lazy" className="absolute inset-0 h-full w-full object-cover" />` : html`<${Music2} size=${24} />`}${i !== undefined && html`<span className="trending-badge">${trendingBadge(t, i)}</span>`}</div>`;
 const TrendingTracks = React.memo(function TrendingTracks({ tracks, loaded, onPick }) {
-  return html`<section aria-busy=${!loaded} aria-label="大家都在听"><h3 className="mb-3 flex items-center gap-2 text-sm text-sand-400"><${Flame} size=${16} />大家都在听</h3><div className="flex snap-x snap-mandatory gap-3 overflow-x-auto pb-3 touch-pan-x">${!loaded && [0, 1, 2].map(i => html`<div key=${i} aria-hidden="true" className="trending-card hh-content-panel shrink-0 rounded-2xl p-2"><div className="aspect-square rounded-xl bg-white/10 animate-pulse" /><div className="mt-2 h-4 rounded bg-white/10" /><div className="mt-2 h-3 w-2/3 rounded bg-white/10" /></div>`)}${loaded && !tracks.length && html`<p className="py-4 text-sm text-sand-400">还没有收听推荐</p>`}${tracks.slice(0, 10).map((t, i) => html`<button key=${t.key || t.title} className="trending-card hh-content-panel shrink-0 snap-start rounded-2xl p-2 text-left" onClick=${() => onPick(`${t.title} ${t.artist}`)}>${cover(t, i)}<p className="mt-2 truncate text-sm" title=${t.title}>${t.title}</p><p className="truncate text-xs text-sand-400" title=${t.artist}>${t.artist}</p></button>`)}</div></section>`;
+  return html`<section aria-busy=${!loaded} aria-label="大家都在听"><h3 className="mb-3 flex items-center gap-2 text-sm text-sand-400"><${Flame} size=${16} />大家都在听</h3><div className="flex snap-x snap-mandatory gap-3 overflow-x-auto pb-3">${!loaded && [0, 1, 2].map(i => html`<div key=${i} aria-hidden="true" className="trending-card hh-content-panel shrink-0 rounded-2xl p-2"><div className="aspect-square rounded-xl bg-white/10 animate-pulse" /><div className="mt-2 h-4 rounded bg-white/10" /><div className="mt-2 h-3 w-2/3 rounded bg-white/10" /></div>`)}${loaded && !tracks.length && html`<p className="py-4 text-sm text-sand-400">还没有收听推荐</p>`}${tracks.slice(0, 10).map((t, i) => html`<button key=${t.key || t.title} className="trending-card hh-content-panel shrink-0 snap-start rounded-2xl p-2 text-left" onClick=${() => onPick(`${t.title} ${t.artist}`)}>${cover(t, i)}<p className="mt-2 truncate text-sm" title=${t.title}>${t.title}</p><p className="truncate text-xs text-sand-400" title=${t.artist}>${t.artist}</p></button>`)}</div></section>`;
 });
 export function DiscoverSections({ client, onPick }) {
   const pickRef = useRef(onPick);
@@ -56,6 +57,7 @@ export function DiscoverSections({ client, onPick }) {
     if (client.required) client.request('/discover/charts').then(data => { if (alive) setCharts(data.charts || []); }).catch(() => {});
     return () => { alive = false; globalThis.removeEventListener?.('hh:plays-synced', refresh); };
   }, [client]);
+  useEffect(() => chart ? pushBackLayer(() => setChart(null)) : undefined, [!!chart]);
   const open = async id => { try { setError(''); setChart(await client.request(`/discover/charts/${encodeURIComponent(id)}`)); } catch { setError('榜单暂时无法打开，请稍后重试'); } };
 
   return html`<div className="space-y-8">
