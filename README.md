@@ -218,7 +218,7 @@ Runtime `HH_CONFIG.peerUrl` optionally overrides the PeerJS backend base URL (de
 | `TURN_QUOTA_STATE_FILE` | Legacy-mode state file; default `music-service/data/turn-quota.json`; account mode uses DB table `turn_quota_state` |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `ALERT_EMAIL_TO` | Nodemailer alerts require host, from and recipient; user/password are optional SMTP authentication. Port defaults to `587` (`465` enables TLS); absent delivery settings log alerts instead |
 | `YTDLP_PATH`, `YTDLP_JS_RUNTIMES`, `YTDLP_SEARCH_TIMEOUT` | Optional yt-dlp executable path, comma-separated JS runtimes (e.g. `node`) and search timeout (default `15000` ms) |
-| `PROXY_URL`, `YT_PROXY`, `YTDLP_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` | YouTube proxy aliases, in precedence order |
+| `PROXY_URL`, `YT_PROXY`, `YTDLP_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` | YouTube proxy aliases, in precedence order. `ss://…` Shadowsocks nodes work too (built-in client) |
 | `YTDLP_COOKIES` | Optional Netscape cookie file; takes precedence over `YT_COOKIE_PATH`, then `music-service/cookies/youtube.txt` |
 | `YTDLP_MIN_INTERVAL_MS`, `YTDLP_BACKOFF_MS` | YouTube process spacing / first retry backoff; defaults `1500` / `4000` ms, with jitter |
 | `YTDLP_PLAYER_CLIENTS` | Semicolon-separated retry strategies, max three; default `default;web_safari,mweb` |

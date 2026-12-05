@@ -23,7 +23,7 @@ Put them in `music-service/.env` (copy [`.env.example`](.env.example); every ent
 
 | Variable | Default | Description |
 |---|---|---|
-| `PROXY_URL` | inherits `HTTPS_PROXY` | **YouTube proxy**, required when deployed in mainland China. `http://127.0.0.1:7890` / `socks5h://127.0.0.1:7890`. yt-dlp and YouTube Music search use it; Bilibili does not |
+| `PROXY_URL` | inherits `HTTPS_PROXY` | **YouTube proxy**, required when deployed in mainland China. `http://127.0.0.1:7890` / `socks5h://127.0.0.1:7890`. yt-dlp and YouTube Music search use it; Bilibili does not. Also accepts a Shadowsocks node directly (`ss://chacha20-ietf-poly1305:password@host:port`, or the SIP002 link a client app copies): the service runs a built-in SS client, so no Clash / sslocal is needed, including on the server |
 | `COOKIE_PATH` | empty | **Bilibili cookie file** (Netscape cookies.txt / JSON exported by an extension / one line `SESSDATA=…; bili_jct=…`). A premium (大会员) account can resolve Hi-Res lossless. The file is reloaded automatically when it changes |
 | `BILIBILI_COOKIE` | empty | Same, as a cookie string (use either this or the file) |
 | `YT_COOKIE_PATH` | empty | Optional. YouTube cookies.txt, for "Sign in to confirm you're not a bot" |

@@ -6,6 +6,7 @@ import { config } from './config.js';
 import { DownloadManager } from './downloads.js';
 import { cors, rateLimit, requireToken } from './lib/guard.js';
 import { redact, toSourceError } from './lib/http.js';
+import { isShadowsocksUrl, startShadowsocksProxy } from './lib/shadowsocks.js';
 import { detectFfmpeg, detectYtdlp } from './lib/tools.js';
 import { pipeRemote } from './lib/transfer.js';
 import { accountInfo } from './providers/bilibili.js';
@@ -25,6 +26,22 @@ import { TurnQuotaGuard, databaseQuotaStore, fileQuotaStore, setTurnQuotaGuard }
 const FORMATS = ['mp3', 'm4a', 'flac', 'best', 'original'];
 const QUALITY_RE = /^[\w-]{1,20}$/; // B 站音轨 id（30280）或 YouTube format_id（251 / 140-drc）
 const ERROR_STATUS = { BAD_INPUT: 400, AUTH: 401, UNAVAILABLE: 404, TIMEOUT: 504, BLOCKED: 503, PROXY: 502, NOT_INSTALLED: 501 };
+
+// PROXY_URL / BILIBILI_PROXY 填 ss:// 节点时：内置 Shadowsocks 客户端在本机开一个 SOCKS5 端口，下面所有代码照常拿到 socks5h://127.0.0.1:端口
+for (const scope of [config.youtube, config.bilibili]) {
+  if (!isShadowsocksUrl(scope.proxy)) continue;
+  const same = [config.youtube, config.bilibili].find(other => other !== scope && other.proxy === scope.proxy && other.ssNode);
+  if (same) { scope.ssNode = same.ssNode; scope.proxy = same.proxy; continue; } // 两边填同一个节点只起一个
+  try {
+    const ss = await startShadowsocksProxy(scope.proxy, { log: console.warn });
+    scope.ssNode = `${ss.node.host}:${ss.node.port} ${ss.node.method}${ss.node.tag ? ` (${ss.node.tag})` : ''}`;
+    scope.proxy = ss.url;
+    process.once('exit', () => ss.server.close());
+  } catch (e) {
+    console.error(`Shadowsocks 节点配置无效，已禁用该代理: ${e.message}`);
+    scope.proxy = null;
+  }
+}
 
 await loadLibrary();
 const downloads = new DownloadManager();
@@ -80,6 +97,9 @@ if (config.signaling) {
   const peerServer = ExpressPeerServer(server, { path: '/', proxied: true, allow_discovery: false,
     createWebSocketServer: options => createAuthenticatedPeerWebSocket(options, { accounts }) });
   peerServer.on('error', e => console.error('[peerjs]', e.message));
+  // 排查一起听"反复重连"用：谁连上了 PeerJS、谁掉了（只打 id 前几位）
+  peerServer.on('connection', client => console.log(`[peerjs] connect peer=${String(client.getId()).slice(0, 11)}`));
+  peerServer.on('disconnect', client => console.log(`[peerjs] disconnect peer=${String(client.getId()).slice(0, 11)}`));
   app.use('/peerjs', peerServer);
 }
 if (accounts) setInterval(() => cleanTemporaryDownloads().catch(e => console.error('Temporary cache cleanup:', e.message)), 60000).unref();
@@ -300,7 +320,7 @@ server.listen(config.port, config.host, async () => {
   console.log(`  yt-dlp:   ${ytdlp ? `${ytdlp.version} (${ytdlp.cmd})` : '未安装 → YouTube Music / YouTube / B站下载不可用'}`);
   console.log(`  ffmpeg:   ${ffmpeg ? '可用' : '未安装 → yt-dlp 源只保存原始音频流，不转码'}`);
   console.log(`  音源:     ${providers.map((p) => p.name).join(', ')}`);
-  console.log(`  YouTube:  ${config.youtube.proxy ? `代理 ${redact(config.youtube.proxy)}` : '直连（国内网络请设置 PROXY_URL）'}`);
+  console.log(`  YouTube:  ${config.youtube.proxy ? `代理 ${redact(config.youtube.proxy)}${config.youtube.ssNode ? ` → 内置 Shadowsocks ${config.youtube.ssNode}` : ''}` : '直连（国内网络请设置 PROXY_URL）'}`);
   console.log(`  YT Cookie: ${config.youtube.cookieFile && existsSync(config.youtube.cookieFile) ? '已加载' : '未配置（频繁下载可能被要求验证）'}`);
   console.log(`  B 站:     ${config.bilibili.cookieFile || config.bilibili.cookie ? `Cookie ${config.bilibili.cookieFile || 'BILIBILI_COOKIE'}` : '未配置 Cookie（最高 192K）'}`);
   accountInfo(); // 预热 B 站会话，并打印登录 / 大会员状态

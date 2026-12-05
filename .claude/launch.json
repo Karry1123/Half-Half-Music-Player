@@ -26,6 +26,26 @@
         "$env:AUTH_MODE='legacy'; node music-service/src/server.js"
       ],
       "port": 8090
+    },
+    {
+      "name": "music-service-signaling",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "$env:ENABLE_SIGNALING='1'; node music-service/src/server.js"
+      ],
+      "port": 8090
+    },
+    {
+      "name": "dev-all-signaling",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "Remove-Item Env:PORT -ErrorAction SilentlyContinue; $env:ENABLE_SIGNALING='1'; node scripts/dev-all.mjs --kill-stale"
+      ],
+      "port": 8080
     }
   ]
 }

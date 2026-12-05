@@ -72,7 +72,8 @@ export function proxyDispatcher(proxy) {
   if (!proxy) return null;
   if (!dispatchers.has(proxy)) {
     const u = new URL(proxy);
-    if (/^socks5h?:$/.test(u.protocol)) dispatchers.set(proxy, new Socks5ProxyAgent(proxy));
+    // undici 只认 socks5://，但它本来就把域名原样交给代理解析（等于 socks5h）；yt-dlp 那边仍然拿到 socks5h
+    if (/^socks5h?:$/.test(u.protocol)) dispatchers.set(proxy, new Socks5ProxyAgent(proxy.replace(/^socks5h:/i, 'socks5:')));
     else if (/^https?:$/.test(u.protocol)) dispatchers.set(proxy, new ProxyAgent(proxy));
     else throw new SourceError('PROXY', `不支持的代理协议 ${u.protocol}（支持 http / https / socks5 / socks5h）`);
   }

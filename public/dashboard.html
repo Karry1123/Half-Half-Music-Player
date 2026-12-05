@@ -312,7 +312,7 @@ const CLIENT_ID = (() => {
     return Math.random().toString(36).slice(2, 12);
   }
 })();
-const STALE_MS = 3000; // 3 秒收不到任何消息（心跳每秒一次）视为连接静默中断
+const STALE_MS = 6000; // 6 秒收不到任何消息（心跳每秒一次）视为连接静默中断；3 秒在手机网络上会把短暂抖动当成掉线而反复重连
 const BG_STALE_MS = 60000; // 对方说自己切到后台了：后台计时器会被浏览器节流，放宽到 60 秒
 const PEER_PREFIX = 'halfhalf-v1-'; // PeerJS ID = 前缀 + 6 位房间码
 const CHUNK = 16000; // PeerJS binary 序列化单包上限约 16KB，按此分片可避免二次切分
@@ -1251,7 +1251,7 @@ class Session {
     peer.on('open', onOpen);
     peer.on('disconnected', () => this.peer === peer && !peer.destroyed && peer.reconnect());
     peer.on('error', (e) => {
-      if (this.rc) return this.scheduleReconnect(); // 重连期间：房主暂时不在 / 网络抖动，继续重试
+      if (this.rc) return this.peerError(e); // 重连期间：继续重试，连续找不到房主则放弃
       if (e.type === 'peer-unavailable') {
         this.leave();
         return set({ joinError: `房间 ${code} 不存在或房主已离开` });
@@ -1283,7 +1283,7 @@ class Session {
     clearInterval(this.statsTimer);
     try { old?.close(); } catch {}
     if (this.rc) return;
-    this.rc = { since: now(), attempt: 0, timer: null, dialTimer: null };
+    this.rc = { since: now(), attempt: 0, unavailable: 0, timer: null, dialTimer: null };
     set({ conn: 'reconnecting', peerReady: false, transfer: null, link: null });
     note(`连接${reason}，正在自动重连…`, 'warn');
     this.scheduleReconnect(300);
@@ -1293,11 +1293,7 @@ class Session {
     const rc = this.rc;
     if (!rc || rc.timer) return;
     clearTimeout(rc.dialTimer);
-    if (now() - rc.since > 90_000) {
-      this.stopReconnect();
-      set({ conn: 'idle' });
-      return toast('自动重连失败：房主可能已离开，或网络长时间不通。可以在主界面重新加入', 'warn');
-    }
+    if (now() - rc.since > 90_000) return this.giveUpReconnect('房主可能已离开，或网络长时间不通');
     rc.timer = setTimeout(() => {
       rc.timer = null;
       if (this.rc !== rc || this.conn?.open) return;
@@ -1318,7 +1314,7 @@ class Session {
         const info = this.invitation;
         const peer = this.peer = new Peer(info.peerId, peerOptions());
         peer.on('open', go);
-        peer.on('error', () => this.scheduleReconnect());
+        peer.on('error', e => this.peerError(e));
       }
       else if (!this.peer || this.peer.destroyed) this.createGuestPeer(code, go);
       else if (this.peer.disconnected) {
@@ -1329,6 +1325,16 @@ class Session {
         }
       } else go();
     }, delay ?? Math.min(8000, 500 * 2 ** rc.attempt));
+  }
+
+  giveUpReconnect(why) {
+    this.stopReconnect();
+    if (this.invitation) { // 好友邀请的会话没有房间码可以"重新加入"，直接退出
+      toast(`自动重连失败：${why}`, 'warn');
+      return this.leave();
+    }
+    set({ conn: 'idle' });
+    toast(`自动重连失败：${why}。可以在主界面重新加入`, 'warn');
   }
 
   stopReconnect() {
@@ -1419,6 +1425,8 @@ class Session {
     this.audioGuard?.cancelResume();
     const wasGuest = this.isGuest;
     this.send({ type: 'bye' });
+    // 同时经信令服务器转告对方：P2P 通道已经坏掉时（正是需要重连的时候）bye 送不到
+    if (this.invitation && !this.byeReceived) this.sendSocial?.({ type: 'LISTEN_LEAVE', sessionId: this.invitation.sessionId });
     this.stopReconnect();
     clearTimeout(this.joinTimer);
     clearInterval(this.statsTimer);
@@ -1453,6 +1461,11 @@ class Session {
 
   peerError(e) {
     console.warn('[peer]', e.type, e);
+    if (this.rc) {
+      // 重连期间：对方的 PeerJS id 连续几次都找不到 → 对方已经离开（主动退出或 App 被杀），不要再试满 90 秒
+      if (e.type === 'peer-unavailable' && ++this.rc.unavailable >= 3) return this.giveUpReconnect('房主已离开');
+      return this.scheduleReconnect(); // 其他错误：房主暂时不在 / 网络抖动，继续重试
+    }
     const msg = { network: '无法连接 PeerJS 信令服务器', 'server-error': 'PeerJS 服务器错误', 'browser-incompatible': '浏览器不支持 WebRTC' }[e.type];
     toast(msg || `连接错误：${e.type}`, 'warn');
     if (e.type === 'browser-incompatible') return this.leave();
@@ -1530,26 +1543,40 @@ class Session {
       this.conn = null;
       clearInterval(this.statsTimer);
       set({ link: null });
-      const name = get().peer?.name || '对方';
-      if (this.isGuest) {
-        if (this.byeReceived) {
-          toast('房主关闭了房间', 'warn');
-          return this.leave();
-        }
-        return this.reconnect('断开'); // 音乐继续按本地锚点播放，后台重连
-      }
+      if (this.byeReceived) return this.peerLeft();
+      if (this.isGuest) return this.reconnect('断开'); // 音乐继续按本地锚点播放，后台重连
       set({ conn: 'waiting', peerReady: false, transfer: null, peerAway: false });
-      if (this.byeReceived) {
-        toast(`${name} 离开了房间`, 'warn');
-        set({ peer: null, ping: null });
-        this.guestClientId = null;
-      } else note(`${name} 断线了，等待 Ta 自动重连…`, 'warn');
+      note(`${get().peer?.name || '对方'} 断线了，等待 Ta 自动重连…`, 'warn');
     });
     c.on('error', (e) => console.warn('[conn]', e));
   }
 
   send(msg) {
     if (this.conn?.open) this.conn.send(msg);
+  }
+
+  /**
+   * 对方明确离开了（收到 bye，或信令服务器转告 LISTEN_SESSION_ENDED）。
+   * 以前只记一个标记、等 DataChannel 的 close 事件：对方的 App 被杀或切网时 close 可能很久才来，
+   * 期间 Guest 会按"静默超时"反复重连一个已经不存在的房主。这里直接收尾，不再重连。
+   */
+  peerLeft() {
+    if (!get().role) return;
+    if (!this.conn && !get().peer) return; // 已经处理过（bye 和服务器的 LISTEN_SESSION_ENDED 都会到这里），别重复提示
+    this.byeReceived = true;
+    const name = get().peer?.name || '对方';
+    const conn = this.conn;
+    this.conn = null;
+    clearInterval(this.statsTimer);
+    try { conn?.close(); } catch {}
+    if (this.isGuest) {
+      toast('房主关闭了房间', 'warn');
+      return this.leave();
+    }
+    this.guestClientId = null;
+    this.peerBg = false;
+    set({ conn: 'waiting', peerReady: false, transfer: null, peerAway: false, link: null, peer: null, ping: null });
+    toast(`${name} 离开了房间`, 'warn');
   }
 
   sendSnapshot() {
@@ -1591,7 +1618,7 @@ class Session {
         if (m.hidden) note(`${get().peer?.name || '对方'} 切到了后台`);
         return;
       case 'bye':
-        this.byeReceived = true;
+        this.peerLeft(); // 不等 DataChannel 的 close（手机上可能几十秒才到，甚至不到），立刻按"对方离开"处理
         return;
       case 'hello':
         // The guest's hello confirms its channel is open and can send `need`.
@@ -1798,15 +1825,15 @@ class Session {
   tick() {
     // Host 心跳：广播实际播放位置
     if (!this.isGuest && this.loadedId && this.conn?.open && now() >= this.anchor.at) this.send({ type: 'state', ...this.stateMsg() });
-    // 双向心跳：每秒一条，任何一方 3 秒收不到对方的任何消息就认为连接静默中断
+    // 双向心跳：每秒一条，任何一方 STALE_MS 收不到对方的任何消息就认为连接静默中断
     if (this.conn?.open) {
       this.send({ type: 'hb' });
       const silent = now() - this.lastRx;
       if (!document.hidden && silent > (this.peerBg ? BG_STALE_MS : STALE_MS)) {
-        if (this.isGuest) this.reconnect('静默超时（3 秒没有心跳）');
+        if (this.isGuest) this.reconnect(`静默超时（${STALE_MS / 1000} 秒没有心跳）`);
         else if (!get().peerAway) {
           set({ peerAway: true });
-          note(`${get().peer?.name || '对方'} 3 秒没有响应，等待 Ta 自动重连…`, 'warn');
+          note(`${get().peer?.name || '对方'} ${STALE_MS / 1000} 秒没有响应，等待 Ta 自动重连…`, 'warn');
         }
       }
     }
@@ -5487,6 +5514,7 @@ function App() {
   const sendSocial = msg => { if (social.current?.readyState === WebSocket.OPEN) social.current.send(JSON.stringify(msg)); else toast('好友服务尚未连接，请稍后重试', 'warn'); };
   useEffect(() => {
     if (!account.required || !account.user?.isActivated) return;
+    session.sendSocial = msg => { if (social.current?.readyState === WebSocket.OPEN) social.current.send(JSON.stringify(msg)); }; // 静默版：离开房间时顺手通知
     let stopped = false, timer, failures = 0;
     const connect = () => {
       clearTimeout(timer);
@@ -5511,6 +5539,7 @@ function App() {
           setHistory(h => { const next = [{ sessionId: m.sessionId, nickname: m.nickname, at: Date.now() }, ...h].slice(0, 30); try { localStorage.setItem(historyKey, JSON.stringify(next)); } catch {} return next; });
         }
         if (m.type === 'LISTEN_SESSION_READY') { session.invitationReady = m.sessionId; session.dialInvitation(); }
+        if (m.type === 'LISTEN_SESSION_ENDED' && session.invitation?.sessionId === m.sessionId) session.peerLeft();
       };
       ws.onclose = () => { clearInterval(presenceTimer); unsubscribe(); setPresence({}); if (!stopped) timer = setTimeout(connect, Math.min(60000, 3000 * 2 ** Math.min(failures++, 5)) + Math.random() * 1000); };
     };

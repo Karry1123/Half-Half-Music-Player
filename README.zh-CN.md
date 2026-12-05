@@ -287,7 +287,7 @@ Dashboard 底部提供「发现/检索、曲库/歌单、好友/动态、设置/
 | `TURN_QUOTA_STATE_FILE` | 旧模式状态文件，默认 `music-service/data/turn-quota.json`；账号模式用 `turn_quota_state` 数据表 |
 | `SMTP_HOST`、`SMTP_PORT`、`SMTP_USER`、`SMTP_PASS`、`SMTP_FROM`、`ALERT_EMAIL_TO` | Nodemailer 告警需配置主机、发件人与收件人；用户名/密码为可选认证。端口默认 `587`（`465` 启用 TLS）；未配投递信息仅记录日志 |
 | `YTDLP_PATH`、`YTDLP_JS_RUNTIMES`、`YTDLP_SEARCH_TIMEOUT` | 可选 yt-dlp 可执行文件路径、逗号分隔的 JS 运行时（如 `node`）及搜索超时（默认 `15000` 毫秒） |
-| `PROXY_URL`、`YT_PROXY`、`YTDLP_PROXY`、`HTTPS_PROXY`、`HTTP_PROXY` | YouTube 代理地址，按列出顺序取首个已配置值 |
+| `PROXY_URL`、`YT_PROXY`、`YTDLP_PROXY`、`HTTPS_PROXY`、`HTTP_PROXY` | YouTube 代理地址，按列出顺序取首个已配置值。也可以直接填 `ss://…` Shadowsocks 节点（服务自带客户端，不需要 Clash） |
 | `YTDLP_COOKIES` | Netscape Cookie 文件路径，优先于 `YT_COOKIE_PATH`，再尝试 `music-service/cookies/youtube.txt` |
 | `YTDLP_MIN_INTERVAL_MS`、`YTDLP_BACKOFF_MS` | YouTube 串行任务间隔 / 首次重试退避，默认 `1500` / `4000` 毫秒，附随机延迟 |
 | `YTDLP_PLAYER_CLIENTS` | 分号分隔的重试策略，最多三组，默认 `default;web_safari,mweb` |
