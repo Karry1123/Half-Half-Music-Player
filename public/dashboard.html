@@ -317,6 +317,9 @@ const BG_STALE_MS = 60000; // 对方说自己切到后台了：后台计时器�
 const PEER_PREFIX = 'halfhalf-v1-'; // PeerJS ID = 前缀 + 6 位房间码
 const CHUNK = 16000; // PeerJS binary 序列化单包上限约 16KB，按此分片可避免二次切分
 const HEARTBEAT_MS = 1000;
+const HOST_REFRESH_EVERY_MS = 12000, HOST_REFRESH_MAX = 5; // 房主等待房客重连时，每 12 秒重新登记一次 PeerJS（最多 5 次）
+const HOST_REFRESH_AFTER_MS = 9000; // 房主：静默超过 STALE_MS 再过这么久还没等到房客重连，就重建自己的 PeerJS 登记
+const SOCIAL_PING_MS = 10000, SOCIAL_STALE_MS = 30000; // 好友 / 邀请 WebSocket 的应用层心跳（见 dropZombie）
 const PEER_WAIT_MS = 12000;
 const PREFETCH_MAX_BYTES = 80 * 1048576; // 超过这个大小的下一首不预缓存（Guest 内存里最多同时放 8 首）
 // 与 music-service 实际接入的平台保持一致（网易云 / QQ / 开放免费库已移除：免费曲库里几乎没有原唱）
@@ -1160,9 +1163,19 @@ class Session {
     if (info.role === 'guest') { this.out.stopAt(now(), 0); this.loadedId = null; }
     set({ role: info.role, conn: 'connecting', roomCode: null, peerReady: false,
       ...(info.role === 'guest' ? { library: [], currentId: null, loaded: false } : {}) });
+    this.openInvitationPeer(info, ready);
+    this.joinTimer = setTimeout(() => {
+      if (this.invitation !== info || this.conn?.open) return;
+      this.leave();
+      toast('一起听连接超时，请检查网络或重新邀请', 'warn');
+    }, 20000);
+  }
+
+  /** 为好友邀请会话创建 PeerJS 实例（首次加入和 refreshHostPeer 重建都走这里） */
+  openInvitationPeer(info, ready) {
     const peer = this.peer = new Peer(info.peerId, peerOptions());
     let announced = false;
-    peer.on('open', () => { if (this.peer !== peer) return; if (info.role === 'host') { if (!announced) { announced = true; ready(info.sessionId); } } else if (this.invitationReady === info.sessionId) this.dialInvitation(); });
+    peer.on('open', () => { if (this.peer !== peer) return; if (info.role === 'host') { if (!announced) { announced = true; ready?.(info.sessionId); } } else if (this.invitationReady === info.sessionId) this.dialInvitation(); });
     peer.on('connection', c => {
       if (this.peer !== peer || info.role !== 'host' || c.peer !== info.remotePeerId || c.metadata?.ticket !== info.ticket || c.metadata?.sessionId !== info.sessionId) return c.close();
       if (this.conn?.open) {
@@ -1175,12 +1188,42 @@ class Session {
     });
     peer.on('disconnected', () => this.peer === peer && !peer.destroyed && peer.reconnect());
     peer.on('error', e => this.peerError(e));
-    this.joinTimer = setTimeout(() => {
-      if (this.invitation !== info || this.conn?.open) return;
-      this.leave();
-      toast('一起听连接超时，请检查网络或重新邀请', 'warn');
-    }, 20000);
+    return peer;
   }
+
+  /**
+   * 房主侧：对方静默很久了，多半是哪一边的网络切换过。房主自己切网时，它到 PeerJS 服务器的 WebSocket 会变成"僵尸"，
+   * 服务器那边早已把它注销，房客怎么拨都是 peer-unavailable。这里把 Peer 销毁重建（同一个 id），重新登记后等房客再拨进来。
+   */
+  refreshHostPeer() {
+    const info = this.invitation;
+    if (!info || info.role !== 'host' || !this.peer) return;
+    const first = !this.peerRefreshedAt;
+    this.peerRefreshedAt = now();
+    const old = this.conn, peer = this.peer;
+    this.conn = null; this.peer = null;
+    clearInterval(this.statsTimer);
+    try { old?.close(); } catch {}
+    try { peer.destroy(); } catch {}
+    set({ conn: 'waiting', peerReady: false, transfer: null, link: null, peerAway: false });
+    if (first) note('网络可能切换过，已重新登记连接，等待对方重连…', 'warn');
+    this.openInvitationPeer(info, null);
+    this.socialWs?.probe?.(); // 好友 WebSocket 多半也死了，顺手探一下（5 秒没 PONG 就重连）
+    this.scheduleHostRefresh();
+  }
+
+  /** 房主在"等待对方重连"期间每隔一段时间重新登记一次（最多约 1 分钟，和房客 90 秒的重连窗口对齐） */
+  scheduleHostRefresh() {
+    clearTimeout(this.hostRefreshTimer);
+    if (this.hostRefreshCount >= HOST_REFRESH_MAX) return;
+    this.hostRefreshTimer = setTimeout(() => {
+      if (this.conn || this.invitation?.role !== 'host' || get().conn !== 'waiting') return;
+      this.hostRefreshCount = (this.hostRefreshCount || 0) + 1;
+      this.refreshHostPeer();
+    }, HOST_REFRESH_EVERY_MS);
+  }
+
+  stopHostRefresh() { clearTimeout(this.hostRefreshTimer); this.hostRefreshTimer = null; this.hostRefreshCount = 0; this.peerRefreshedAt = 0; }
 
   dialInvitation() {
     const info = this.invitation;
@@ -1298,6 +1341,9 @@ class Session {
       rc.timer = null;
       if (this.rc !== rc || this.conn?.open) return;
       rc.attempt++;
+      // 第一次拨号没成功（8 秒超时 / 出错）就把 PeerJS 整个重建：手机切网后它到信令服务器的 WebSocket 往往已经是
+      // "僵尸"（浏览器不报错、disconnected 也不触发），在上面怎么 connect 都发不出去，只有换一条新连接才行
+      if (rc.attempt >= 2 && this.peer && !this.peer.destroyed) { const dead = this.peer; this.peer = null; try { dead.destroy(); } catch {} this.socialWs?.probe?.(); } // 好友 WebSocket 多半也死了，顺手探一下
       const code = get().roomCode;
       const go = () => {
         if (this.rc !== rc) return;
@@ -1450,6 +1496,7 @@ class Session {
   }
 
   destroyPeer() {
+    this.stopHostRefresh();
     this.invitation = null;
     this.invitationReady = null;
     // 先解除引用再关闭：PeerJS 会同步触发 close 事件，避免主动离开也弹出"连接已断开"
@@ -1463,7 +1510,8 @@ class Session {
     console.warn('[peer]', e.type, e);
     if (this.rc) {
       // 重连期间：对方的 PeerJS id 连续几次都找不到 → 对方已经离开（主动退出或 App 被杀），不要再试满 90 秒
-      if (e.type === 'peer-unavailable' && ++this.rc.unavailable >= 3) return this.giveUpReconnect('房主已离开');
+      // 房主自己切网时它在服务器上的注册也会丢，要给它 30 秒重新注册（见 refreshHostPeer），不能几秒内就判定它离开了
+      if (e.type === 'peer-unavailable' && ++this.rc.unavailable >= 3 && now() - this.rc.since > 30_000) return this.giveUpReconnect('房主已离开');
       return this.scheduleReconnect(); // 其他错误：房主暂时不在 / 网络抖动，继续重试
     }
     const msg = { network: '无法连接 PeerJS 信令服务器', 'server-error': 'PeerJS 服务器错误', 'browser-incompatible': '浏览器不支持 WebRTC' }[e.type];
@@ -1488,6 +1536,7 @@ class Session {
       if (this.conn !== c) return c.close(); // 已经被更新的连接取代
       const wasReconnect = this.isGuest ? !!this.rc : c.reconnected;
       this.stopReconnect();
+      this.stopHostRefresh();
       clearTimeout(this.joinTimer);
       this.lastRx = now();
       this.peerBg = false;
@@ -1547,6 +1596,7 @@ class Session {
       if (this.isGuest) return this.reconnect('断开'); // 音乐继续按本地锚点播放，后台重连
       set({ conn: 'waiting', peerReady: false, transfer: null, peerAway: false });
       note(`${get().peer?.name || '对方'} 断线了，等待 Ta 自动重连…`, 'warn');
+      this.scheduleHostRefresh();
     });
     c.on('error', (e) => console.warn('[conn]', e));
   }
@@ -1834,7 +1884,7 @@ class Session {
         else if (!get().peerAway) {
           set({ peerAway: true });
           note(`${get().peer?.name || '对方'} ${STALE_MS / 1000} 秒没有响应，等待 Ta 自动重连…`, 'warn');
-        }
+        } else if (silent > (this.peerBg ? BG_STALE_MS : STALE_MS) + HOST_REFRESH_AFTER_MS && now() - (this.peerRefreshedAt || 0) > 30_000) this.refreshHostPeer();
       }
     }
     // Guest 每 2 秒补一次时钟样本
@@ -5521,13 +5571,33 @@ function App() {
       if (stopped || navigator.onLine === false || (document.hidden && !get().playing && !session.conn?.open)) return;
       const url = new URL(HH.signalUrl || HH.wsUrl || `${API_BASE}/ws`, location.href); url.protocol = ['https:', 'wss:'].includes(url.protocol) ? 'wss:' : 'ws:'; url.searchParams.set('token', accessToken());
       const ws = social.current = new WebSocket(url);
-      let previousPresence = '';
+      let previousPresence = '', lastMsg = Date.now();
+      // 应用层心跳：手机切网 / 断网后这条 TCP 会变成"僵尸"——浏览器既不报错也不触发 close，readyState 一直是 OPEN，
+      // 邀请、READY、ENDED 全都收不到。每 15 秒 PING 一次，40 秒收不到任何消息就自己断掉重连。
+      const dropZombie = () => { if (social.current !== ws) return; ws.onclose = null; ws.onmessage = null; cleanup(); try { ws.close(); } catch {} social.current = null; connect(); };
+      const hbTimer = setInterval(() => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (Date.now() - lastMsg > SOCIAL_STALE_MS) return dropZombie();
+        try { ws.send(JSON.stringify({ type: 'PING' })); } catch {}
+      }, SOCIAL_PING_MS);
+      const probe = () => { // 从后台回来 / 网络恢复：发一个 PING，5 秒没回音就按僵尸处理
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const before = lastMsg;
+        try { ws.send(JSON.stringify({ type: 'PING' })); } catch {}
+        setTimeout(() => { if (social.current === ws && lastMsg === before) dropZombie(); }, 5000);
+      };
+      ws.probe = probe;
+      ws.stale = () => Date.now() - lastMsg; // 调试用（window.__hh.session.socialWs）
+      session.socialWs = ws;
       const publish = () => { const s = get(), item = s.library.find(x => x.id === s.currentId); const data = JSON.stringify({ type: 'PRESENCE_UPDATE', nowPlaying: s.playing && item ? { title: item.title, artist: item.artist, playing: true } : null }); if (ws.readyState === WebSocket.OPEN && data !== previousPresence) { previousPresence = data; ws.send(data); } };
-      ws.onopen = () => { failures = 0; publish(); };
+      ws.onopen = () => { failures = 0; lastMsg = Date.now(); publish(); };
       const presenceTimer = setInterval(() => { if (!document.hidden || get().playing) { previousPresence = ''; publish(); } }, 60000);
       const unsubscribe = store.subscribe(publish);
+      const cleanup = () => { clearInterval(presenceTimer); clearInterval(hbTimer); unsubscribe(); setPresence({}); };
       ws.onmessage = event => {
+        lastMsg = Date.now();
         let m; try { m = JSON.parse(event.data); } catch { return; }
+        if (m.type === 'PONG') return;
         if (m.type === 'FRIEND_PRESENCE') setPresence(p => ({ ...p, [m.userId]: m }));
         if (m.type === 'INVITE_LISTEN_REQUEST') setInvitation(m);
         if (m.type === 'INVITE_LISTEN_SENT') toast('邀请已发送');
@@ -5541,9 +5611,13 @@ function App() {
         if (m.type === 'LISTEN_SESSION_READY') { session.invitationReady = m.sessionId; session.dialInvitation(); }
         if (m.type === 'LISTEN_SESSION_ENDED' && session.invitation?.sessionId === m.sessionId) session.peerLeft();
       };
-      ws.onclose = () => { clearInterval(presenceTimer); unsubscribe(); setPresence({}); if (!stopped) timer = setTimeout(connect, Math.min(60000, 3000 * 2 ** Math.min(failures++, 5)) + Math.random() * 1000); };
+      ws.onclose = () => { cleanup(); if (!stopped) timer = setTimeout(connect, Math.min(60000, 3000 * 2 ** Math.min(failures++, 5)) + Math.random() * 1000); };
     };
-    const reconnect = () => { if (!document.hidden && navigator.onLine !== false && (!social.current || social.current.readyState === WebSocket.CLOSED)) connect(); };
+    const reconnect = () => {
+      if (document.hidden || navigator.onLine === false) return;
+      if (!social.current || social.current.readyState === WebSocket.CLOSED) return connect();
+      social.current.probe?.(); // 看起来还连着，但可能已经是僵尸
+    };
     document.addEventListener('visibilitychange', reconnect);
     window.addEventListener('online', reconnect);
     connect();

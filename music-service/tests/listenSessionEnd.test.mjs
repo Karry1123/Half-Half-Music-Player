@@ -94,3 +94,12 @@ test('a party whose sockets stay gone past the grace period ends the session; a 
     assert.equal(ended.sessionId, sessionId); assert.equal(ended.reason, 'offline'); assert.equal(ended.userId, host.id);
   } finally { await h.close(); }
 });
+
+test('answers application-level PING with PONG (phones use it to spot dead sockets)', async () => {
+  const h = await harness();
+  try {
+    const a = await h.connect('pinger');
+    a.send({ type: 'PING' });
+    await h.take(a, 'PONG');
+  } finally { await h.close(); }
+});

@@ -69,8 +69,10 @@ export class AccountClient {
       await this.store(`${this.key}.lastUserId`, '');
     }
   }
-  async request(path, body, method = body ? 'POST' : 'GET') {
-    const r = await fetch(`${this.base}${path}`, { method, headers: { 'Content-Type': 'application/json', ...(this.token && { Authorization: `Bearer ${this.token}` }) }, ...(body && { body: JSON.stringify(body) }), signal: AbortSignal.timeout(60000) });
+  // 默认 15 秒超时：手机切网后浏览器可能复用一条已经死掉的 keep-alive 连接，请求会一直挂着（不报错），
+  // 一起听的加入流程（/auth/me、peer-ticket）不能被它卡住一分钟。歌单同步这种大请求单独给更长的时间。
+  async request(path, body, method = body ? 'POST' : 'GET', { timeout = 15000 } = {}) {
+    const r = await fetch(`${this.base}${path}`, { method, headers: { 'Content-Type': 'application/json', ...(this.token && { Authorization: `Bearer ${this.token}` }) }, ...(body && { body: JSON.stringify(body) }), signal: AbortSignal.timeout(timeout) });
     const data = await r.json();
     if (!r.ok) throw Object.assign(new Error(data.error || `HTTP ${r.status}`), { code: data.code, status: r.status,
       retryAfter: Math.max(0, Number(r.headers.get('Retry-After')) || 0) * 1000 });
@@ -105,8 +107,8 @@ export class AccountClient {
   }
   async activate(code) { this.user = await this.request('/auth/activate', { code }); await this.cacheUser(); }
   async logout() { try { await this.request('/auth/logout', {}); } finally { await this.persist(''); this.user = null; this.playlists = []; this.revision = 0; } }
-  async pull() { const data = await this.request('/account/library'); this.revision = data.revision; this.playlists = data.playlists; return data.playlists; }
-  async push(playlists) { const data = await this.request('/account/library', { revision: this.revision, playlists }, 'PUT'); this.revision = data.revision; this.playlists = data.playlists; }
+  async pull() { const data = await this.request('/account/library', null, 'GET', { timeout: 60000 }); this.revision = data.revision; this.playlists = data.playlists; return data.playlists; }
+  async push(playlists) { const data = await this.request('/account/library', { revision: this.revision, playlists }, 'PUT', { timeout: 60000 }); this.revision = data.revision; this.playlists = data.playlists; }
   async assertActive() { if (!this.required) return; this.user = await this.request('/auth/me'); if (!this.user.isActivated) throw new Error('请先激活账号'); }
   async peerTicket(room) { if (!this.required) return ''; await this.assertActive(); return (await this.request('/account/peer-ticket', { room })).ticket; }
   async verifyPeer(ticket, room) { if (this.required) await this.request('/account/verify-peer', { ticket, room }); }

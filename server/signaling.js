@@ -206,6 +206,7 @@ export function attachSignaling(httpServer, path = '/ws', authorize = authorizeA
       } catch {
         return;
       }
+      if (msg.type === 'PING') return send(ws, { type: 'PONG' }); // 客户端应用层心跳：手机切网后 TCP 会变成"僵尸"，浏览器不报错，靠它发现
       try { if (!(await socialMessage(ws, msg))) onMessage(ws, msg); }
       catch (e) { send(ws, { type: 'error', message: e.message }); }
     });
